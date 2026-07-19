@@ -1,0 +1,827 @@
+/**
+ * Telegram-бот: 3-денний AI-інтенсив — версія 3.1
+ *
+ * Працює БЕЗ webhook, через getUpdates:
+ * - /start перевіряється автоматично раз на хвилину;
+ * - урок 1 надсилається одразу;
+ * - урок 2 — наступного календарного дня о 10:00 за Києвом;
+ * - урок 3 — ще через день о 10:00 за Києвом;
+ * - після уроку 3 надсилається кнопка із заявкою.
+ */
+
+const CONFIG = {
+  // ВАЖЛИВО: встав сюди НОВИЙ токен після перевипуску в BotFather.
+  TELEGRAM_TOKEN: "Вставити_Телеграм_Токен_Сюди",
+
+  SPREADSHEET_ID: "Вставити_ID_гуглтаблиці_Сюди",
+  SHEET_NAME: "Учасники",
+
+  LESSON_CHANNEL_ID: "Сюди_вставити_ID_каналу",
+  LESSON_1_MESSAGE_ID: 12,
+  LESSON_2_MESSAGE_ID: 13,
+  LESSON_3_MESSAGE_ID: 16,
+
+  WEBSITE_URL: "Сюди_посилання_на_сайт_продажу",
+  TIMEZONE: "Europe/Kyiv",
+
+  // Встав сюди свій Telegram ID цифрами, без лапок.
+  ADMIN_TELEGRAM_ID: адмін панель ID телеграм акаунту,
+
+  // Окремий аркуш для статистики.
+  STATS_SHEET_NAME: "Статистика",
+
+  // Уроки надсилаються лише в цю годину.
+  LESSON_SEND_HOUR: 10
+};
+
+const COLUMNS = {
+  TELEGRAM_ID: 1,
+  FIRST_NAME: 2,
+  USERNAME: 3,
+  START_DATE: 4,
+  LESSON_1: 5,
+  LESSON_2: 6,
+  LESSON_3: 7,
+  COMPLETED: 8,
+  APPLICATION_LINK: 9,
+  LAST_ACTION: 10,
+  STATUS: 11
+};
+
+const PROPERTIES = {
+  UPDATE_OFFSET: "TELEGRAM_UPDATE_OFFSET",
+  LESSON_SEND_HOUR: "LESSON_SEND_HOUR"
+};
+
+/**
+ * Основна функція отримання нових повідомлень через getUpdates.
+ * Запускається автоматично тригером раз на хвилину.
+ */
+function pollTelegramUpdates() {
+  const lock = LockService.getScriptLock();
+
+  if (!lock.tryLock(5000)) {
+    return;
+  }
+
+  try {
+    const properties = PropertiesService.getScriptProperties();
+    const savedOffset = properties.getProperty(PROPERTIES.UPDATE_OFFSET);
+
+    const payload = {
+      limit: 100,
+      timeout: 0,
+      allowed_updates: ["message"]
+    };
+
+    if (savedOffset) {
+      payload.offset = Number(savedOffset);
+    }
+
+    const response = telegramRequest("getUpdates", payload);
+    const updates = Array.isArray(response.result) ? response.result : [];
+
+    updates.forEach(function(update) {
+      try {
+        if (update.message) {
+          handleUserMessage(update.message);
+        }
+      } catch (error) {
+        console.error(
+          "Помилка під час обробки update " + update.update_id + ":",
+          error
+        );
+      } finally {
+        // Підтверджуємо update навіть після помилки,
+        // щоб Telegram не надсилав його нескінченно.
+        properties.setProperty(
+          PROPERTIES.UPDATE_OFFSET,
+          String(update.update_id + 1)
+        );
+      }
+    });
+
+  } catch (error) {
+    console.error("pollTelegramUpdates error:", error);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Обробляє приватні повідомлення користувачів.
+ */
+function handleUserMessage(message) {
+  if (!message.chat || message.chat.type !== "private") {
+    return;
+  }
+
+  const text = String(message.text || "").trim();
+
+  if (
+    text.startsWith("/admin") ||
+    text.startsWith("/stats") ||
+    text.startsWith("/settime") ||
+    text.startsWith("/testlesson2") ||
+    text.startsWith("/testlesson3") ||
+    text.startsWith("/checklesson3") ||
+    text.startsWith("/refreshstats")
+  ) {
+    handleAdminCommand(message, text);
+    return;
+  }
+
+  if (text === "/start" || text.startsWith("/start ")) {
+    handleStart(message);
+    return;
+  }
+
+  if (text === "/help") {
+    sendMessage(
+      message.chat.id,
+      "Для початку триденного AI-інтенсиву натисни /start."
+    );
+  }
+}
+
+/**
+ * Реєструє учасника та надсилає перший урок.
+ */
+function handleStart(message) {
+  const lock = LockService.getScriptLock();
+
+  try {
+    lock.waitLock(15000);
+
+    const sheet = getParticipantsSheet();
+    const chatId = String(message.chat.id);
+    const existingRow = findParticipantRow(sheet, chatId);
+
+    if (existingRow) {
+      const completed = isTrue(
+        sheet.getRange(existingRow, COLUMNS.COMPLETED).getValue()
+      );
+
+      if (completed) {
+        sendMessage(
+          chatId,
+          "✅ Ти вже завершив цей триденний AI-інтенсив."
+        );
+      } else {
+        sendMessage(
+          chatId,
+          "✅ Ти вже зареєстрований на AI-інтенсив.\n\n" +
+          "Наступні уроки відкриватимуться автоматично."
+        );
+      }
+
+      return;
+    }
+
+    const firstName =
+      message.from && message.from.first_name
+        ? message.from.first_name
+        : "";
+
+    const username =
+      message.from && message.from.username
+        ? "@" + message.from.username
+        : "";
+
+    const now = new Date();
+
+    sheet.appendRow([
+      chatId,
+      firstName,
+      username,
+      now,
+      false,
+      false,
+      false,
+      false,
+      false,
+      now,
+      "Активний"
+    ]);
+
+    const newRow = sheet.getLastRow();
+
+    sendWelcomeMessage(chatId, firstName);
+
+    // Невелика пауза, щоб привітання встигло прочитатися.
+    Utilities.sleep(10000);
+
+    copyLesson(chatId, CONFIG.LESSON_1_MESSAGE_ID);
+
+    sheet.getRange(newRow, COLUMNS.LESSON_1).setValue(true);
+    sheet.getRange(newRow, COLUMNS.LAST_ACTION).setValue(new Date());
+
+  } catch (error) {
+    console.error("handleStart error:", error);
+
+    try {
+      sendMessage(
+        message.chat.id,
+        "Сталася тимчасова помилка. Спробуй натиснути /start ще раз."
+      );
+    } catch (sendError) {
+      console.error("Не вдалося надіслати повідомлення про помилку:", sendError);
+    }
+  } finally {
+    try {
+      lock.releaseLock();
+    } catch (error) {}
+  }
+}
+
+function sendWelcomeMessage(chatId, firstName) {
+  const safeName = escapeHtml(firstName || "друже");
+
+  const text =
+    `👋 <b>Вітаю, ${safeName}!</b>\n\n` +
+    `Ти успішно зареєструвався на наш ` +
+    `<b>3-денний інтенсив із впровадження AI</b>.\n\n` +
+    `Протягом трьох днів ти дізнаєшся, як використовувати ` +
+    `штучний інтелект у роботі та бізнесі, автоматизувати ` +
+    `рутинні процеси й економити час.\n\n` +
+    `🚀 <b>Перший урок уже відкрито.</b>\n\n` +
+    `Наступний урок бот надішле завтра близько 10:00.`;
+
+  sendMessage(chatId, text);
+}
+
+/**
+ * Перевіряє, кому потрібно надіслати урок 2 або 3.
+ * Запускається тригером щохвилини, щоб надіслати урок максимально близько до 10:00.
+ */
+function checkIntensiveLessons() {
+  const now = new Date();
+  const currentHour = Number(
+    Utilities.formatDate(now, CONFIG.TIMEZONE, "H")
+  );
+
+  // Apps Script запускає часові тригери не до секунди,
+  // тому урок прийде максимально близько до 10:00, зазвичай у перші хвилини години.
+  if (currentHour !== getLessonSendHour()) {
+    return;
+  }
+
+  const lock = LockService.getScriptLock();
+
+  if (!lock.tryLock(20000)) {
+    return;
+  }
+
+  try {
+    const sheet = getParticipantsSheet();
+    const lastRow = sheet.getLastRow();
+
+    if (lastRow < 2) {
+      return;
+    }
+
+    const values = sheet
+      .getRange(2, 1, lastRow - 1, COLUMNS.STATUS)
+      .getValues();
+
+    values.forEach(function(row, index) {
+      const sheetRow = index + 2;
+
+      const chatId = String(row[COLUMNS.TELEGRAM_ID - 1] || "");
+      const startDate = row[COLUMNS.START_DATE - 1];
+      const lesson1Sent = isTrue(row[COLUMNS.LESSON_1 - 1]);
+      const lesson2Sent = isTrue(row[COLUMNS.LESSON_2 - 1]);
+      const lesson3Sent = isTrue(row[COLUMNS.LESSON_3 - 1]);
+      const completed = isTrue(row[COLUMNS.COMPLETED - 1]);
+      const status = String(row[COLUMNS.STATUS - 1] || "");
+
+      if (!chatId || !startDate || completed || status === "Зупинений") {
+        return;
+      }
+
+      const courseDay = getCourseDay(startDate, now);
+
+      try {
+        if (!lesson1Sent) {
+          copyLesson(chatId, CONFIG.LESSON_1_MESSAGE_ID);
+          sheet.getRange(sheetRow, COLUMNS.LESSON_1).setValue(true);
+          Utilities.sleep(600);
+        }
+
+        if (courseDay >= 2 && !lesson2Sent) {
+          sendSecondDay(chatId);
+          sheet.getRange(sheetRow, COLUMNS.LESSON_2).setValue(true);
+          sheet.getRange(sheetRow, COLUMNS.LAST_ACTION).setValue(new Date());
+          Utilities.sleep(800);
+        }
+
+        if (courseDay >= 3 && !lesson3Sent) {
+          sendThirdDay(chatId);
+
+          sheet.getRange(sheetRow, COLUMNS.LESSON_3).setValue(true);
+          sheet.getRange(sheetRow, COLUMNS.COMPLETED).setValue(true);
+          sheet.getRange(sheetRow, COLUMNS.APPLICATION_LINK).setValue(true);
+          sheet.getRange(sheetRow, COLUMNS.LAST_ACTION).setValue(new Date());
+          sheet.getRange(sheetRow, COLUMNS.STATUS).setValue("Завершив");
+        }
+      } catch (error) {
+        console.error(
+          "Помилка для Telegram ID " + chatId + ":",
+          error
+        );
+
+        sheet
+          .getRange(sheetRow, COLUMNS.LAST_ACTION)
+          .setValue("Помилка: " + new Date());
+      }
+
+      Utilities.sleep(300);
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function sendSecondDay(chatId) {
+  sendMessage(
+    chatId,
+    `☀️ <b>Доброго ранку!</b>\n\n` +
+    `Відкрито <b>другий урок</b> нашого триденного ` +
+    `AI-інтенсиву.\n\n` +
+    `Переглядай новий матеріал нижче та застосовуй ` +
+    `отримані знання на практиці.`
+  );
+
+  Utilities.sleep(800);
+  copyLesson(chatId, CONFIG.LESSON_2_MESSAGE_ID);
+}
+
+function sendThirdDay(chatId) {
+  sendMessage(
+    chatId,
+    `🔥 <b>Відкрито фінальний урок!</b>\n\n` +
+    `Сьогодні третій і завершальний день нашого AI-інтенсиву.\n\n` +
+    `Переглядай фінальний матеріал нижче.`
+  );
+
+  Utilities.sleep(800);
+  copyLesson(chatId, CONFIG.LESSON_3_MESSAGE_ID);
+
+  Utilities.sleep(1200);
+  sendApplicationMessage(chatId);
+}
+
+function sendApplicationMessage(chatId) {
+  const keyboard = {
+    inline_keyboard: [
+      [
+        {
+          text: "🚀 Залишити заявку",
+          url: CONFIG.WEBSITE_URL
+        }
+      ]
+    ]
+  };
+
+  const text =
+    `✅ <b>Вітаємо із завершенням інтенсиву!</b>\n\n` +
+    `Хочеш повноцінно впровадити AI у свою роботу або бізнес?\n\n` +
+    `Натисни кнопку нижче, щоб залишити заявку. Ми зв'яжемося ` +
+    `з тобою та допоможемо підібрати відповідне рішення.`;
+
+  sendMessage(chatId, text, keyboard);
+}
+
+function copyLesson(chatId, messageId) {
+  return telegramRequest("copyMessage", {
+    chat_id: chatId,
+    from_chat_id: CONFIG.LESSON_CHANNEL_ID,
+    message_id: messageId
+  });
+}
+
+function sendMessage(chatId, text, replyMarkup) {
+  const payload = {
+    chat_id: chatId,
+    text: text,
+    parse_mode: "HTML",
+    disable_web_page_preview: true
+  };
+
+  if (replyMarkup) {
+    payload.reply_markup = replyMarkup;
+  }
+
+  return telegramRequest("sendMessage", payload);
+}
+
+function telegramRequest(method, payload) {
+  const url =
+    "https://api.telegram.org/bot" +
+    CONFIG.TELEGRAM_TOKEN +
+    "/" +
+    method;
+
+  const response = UrlFetchApp.fetch(url, {
+    method: "post",
+    contentType: "application/json",
+    payload: JSON.stringify(payload || {}),
+    muteHttpExceptions: true
+  });
+
+  const statusCode = response.getResponseCode();
+  const responseText = response.getContentText();
+
+  let result;
+
+  try {
+    result = JSON.parse(responseText);
+  } catch (error) {
+    throw new Error(
+      "Telegram повернув некоректну відповідь: " + responseText
+    );
+  }
+
+  if (statusCode < 200 || statusCode >= 300 || !result.ok) {
+    throw new Error(
+      "Telegram API error у методі " +
+      method +
+      ": " +
+      responseText
+    );
+  }
+
+  return result;
+}
+
+function getParticipantsSheet() {
+  const spreadsheet = SpreadsheetApp.openById(
+    CONFIG.SPREADSHEET_ID
+  );
+
+  const sheet = spreadsheet.getSheetByName(
+    CONFIG.SHEET_NAME
+  );
+
+  if (!sheet) {
+    throw new Error(
+      `У таблиці немає аркуша "${CONFIG.SHEET_NAME}".`
+    );
+  }
+
+  return sheet;
+}
+
+function findParticipantRow(sheet, chatId) {
+  const lastRow = sheet.getLastRow();
+
+  if (lastRow < 2) {
+    return null;
+  }
+
+  const telegramIds = sheet
+    .getRange(2, COLUMNS.TELEGRAM_ID, lastRow - 1, 1)
+    .getDisplayValues();
+
+  for (let i = 0; i < telegramIds.length; i++) {
+    if (String(telegramIds[i][0]) === String(chatId)) {
+      return i + 2;
+    }
+  }
+
+  return null;
+}
+
+function getCourseDay(startDate, currentDate) {
+  const startString = Utilities.formatDate(
+    new Date(startDate),
+    CONFIG.TIMEZONE,
+    "yyyy-MM-dd"
+  );
+
+  const currentString = Utilities.formatDate(
+    new Date(currentDate),
+    CONFIG.TIMEZONE,
+    "yyyy-MM-dd"
+  );
+
+  const startParts = startString.split("-").map(Number);
+  const currentParts = currentString.split("-").map(Number);
+
+  const startUtc = Date.UTC(
+    startParts[0],
+    startParts[1] - 1,
+    startParts[2]
+  );
+
+  const currentUtc = Date.UTC(
+    currentParts[0],
+    currentParts[1] - 1,
+    currentParts[2]
+  );
+
+  return Math.floor((currentUtc - startUtc) / 86400000) + 1;
+}
+
+function isTrue(value) {
+  return (
+    value === true ||
+    String(value).toLowerCase() === "true" ||
+    String(value).toLowerCase() === "так" ||
+    String(value) === "✅"
+  );
+}
+
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+
+function isAdmin(message) {
+  return (
+    message &&
+    message.from &&
+    Number(message.from.id) === Number(CONFIG.ADMIN_TELEGRAM_ID)
+  );
+}
+
+function handleAdminCommand(message, text) {
+  const chatId = message.chat.id;
+
+  if (!isAdmin(message)) {
+    sendMessage(chatId, "⛔ Ця команда доступна лише адміністратору.");
+    return;
+  }
+
+  if (text === "/admin") {
+    sendMessage(
+      chatId,
+      "🛠 <b>Адмін-панель</b>\n\n" +
+      "/stats — статистика інтенсиву\n" +
+      "/refreshstats — оновити аркуш «Статистика»\n" +
+      "/settime 10 — змінити годину розсилки\n" +
+      "/testlesson2 — надіслати собі урок 2\n" +
+      "/testlesson3 — надіслати собі урок 3\n" +
+      "/checklesson3 — перевірити лише пост уроку 3"
+    );
+    return;
+  }
+
+  if (text === "/stats") {
+    sendAdminStats(chatId);
+    return;
+  }
+
+  if (text === "/refreshstats") {
+    updateStatisticsSheet();
+    sendMessage(chatId, "✅ Аркуш «Статистика» оновлено.");
+    return;
+  }
+
+  if (text.startsWith("/settime")) {
+    const parts = text.split(/\s+/);
+    const hour = Number(parts[1]);
+
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+      sendMessage(chatId, "Вкажи годину від 0 до 23. Наприклад: /settime 10");
+      return;
+    }
+
+    PropertiesService.getScriptProperties().setProperty(
+      PROPERTIES.LESSON_SEND_HOUR,
+      String(hour)
+    );
+
+    sendMessage(
+      chatId,
+      `✅ Час розсилки змінено на ${String(hour).padStart(2, "0")}:00.`
+    );
+    return;
+  }
+
+  if (text === "/testlesson2") {
+    try {
+      sendSecondDay(chatId);
+      sendMessage(chatId, "✅ Тест другого уроку пройшов успішно.");
+    } catch (error) {
+      console.error("testlesson2 error:", error);
+      sendMessage(
+        chatId,
+        "❌ Не вдалося надіслати другий урок.\n\n" +
+        escapeHtml(String(error.message || error))
+      );
+    }
+    return;
+  }
+
+
+  if (text === "/checklesson3") {
+    try {
+      copyLesson(chatId, CONFIG.LESSON_3_MESSAGE_ID);
+      sendMessage(
+        chatId,
+        "✅ Пост уроку 3 доступний. MESSAGE_ID: " +
+        CONFIG.LESSON_3_MESSAGE_ID
+      );
+    } catch (error) {
+      console.error("checklesson3 error:", error);
+      sendMessage(
+        chatId,
+        "❌ Пост уроку 3 не копіюється. Перевір MESSAGE_ID.\n\n" +
+        escapeHtml(String(error.message || error))
+      );
+    }
+    return;
+  }
+
+  if (text === "/testlesson3") {
+    try {
+      sendThirdDay(chatId);
+      sendMessage(chatId, "✅ Тест третього уроку пройшов успішно.");
+    } catch (error) {
+      console.error("testlesson3 error:", error);
+      sendMessage(
+        chatId,
+        "❌ Не вдалося надіслати третій урок.\n\n" +
+        escapeHtml(String(error.message || error))
+      );
+    }
+    return;
+  }
+}
+
+function getLessonSendHour() {
+  const value = PropertiesService
+    .getScriptProperties()
+    .getProperty(PROPERTIES.LESSON_SEND_HOUR);
+
+  if (value === null) return CONFIG.LESSON_SEND_HOUR;
+
+  const hour = Number(value);
+  return Number.isInteger(hour) && hour >= 0 && hour <= 23
+    ? hour
+    : CONFIG.LESSON_SEND_HOUR;
+}
+
+function calculateStatistics() {
+  const sheet = getParticipantsSheet();
+  const lastRow = sheet.getLastRow();
+
+  const stats = {
+    total: 0,
+    lesson1: 0,
+    lesson2: 0,
+    lesson3: 0,
+    completed: 0,
+    active: 0
+  };
+
+  if (lastRow < 2) return stats;
+
+  const rows = sheet
+    .getRange(2, 1, lastRow - 1, COLUMNS.STATUS)
+    .getValues();
+
+  stats.total = rows.length;
+
+  rows.forEach(function(row) {
+    if (isTrue(row[COLUMNS.LESSON_1 - 1])) stats.lesson1++;
+    if (isTrue(row[COLUMNS.LESSON_2 - 1])) stats.lesson2++;
+    if (isTrue(row[COLUMNS.LESSON_3 - 1])) stats.lesson3++;
+    if (isTrue(row[COLUMNS.COMPLETED - 1])) stats.completed++;
+
+    if (String(row[COLUMNS.STATUS - 1] || "") === "Активний") {
+      stats.active++;
+    }
+  });
+
+  return stats;
+}
+
+function sendAdminStats(chatId) {
+  const stats = calculateStatistics();
+
+  sendMessage(
+    chatId,
+    "📊 <b>Статистика AI-інтенсиву</b>\n\n" +
+    `Усього учасників: <b>${stats.total}</b>\n` +
+    `Отримали урок 1: <b>${stats.lesson1}</b>\n` +
+    `Отримали урок 2: <b>${stats.lesson2}</b>\n` +
+    `Отримали урок 3: <b>${stats.lesson3}</b>\n` +
+    `Завершили курс: <b>${stats.completed}</b>\n` +
+    `Активні зараз: <b>${stats.active}</b>\n` +
+    `Час розсилки: <b>${String(getLessonSendHour()).padStart(2, "0")}:00</b>`
+  );
+}
+
+function updateStatisticsSheet() {
+  const spreadsheet = SpreadsheetApp.openById(CONFIG.SPREADSHEET_ID);
+  let sheet = spreadsheet.getSheetByName(CONFIG.STATS_SHEET_NAME);
+
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(CONFIG.STATS_SHEET_NAME);
+  }
+
+  const stats = calculateStatistics();
+
+  sheet.clearContents();
+  sheet.getRange(1, 1, 8, 2).setValues([
+    ["Показник", "Значення"],
+    ["Оновлено", new Date()],
+    ["Усього учасників", stats.total],
+    ["Отримали урок 1", stats.lesson1],
+    ["Отримали урок 2", stats.lesson2],
+    ["Отримали урок 3", stats.lesson3],
+    ["Завершили курс", stats.completed],
+    ["Активні зараз", stats.active]
+  ]);
+
+  sheet.setFrozenRows(1);
+  sheet.autoResizeColumns(1, 2);
+}
+
+/**
+ * Створює або оновлює обидва потрібні тригери.
+ * Запусти вручну один раз після вставлення коду.
+ */
+function setupTriggers() {
+  const handlers = [
+    "pollTelegramUpdates",
+    "checkIntensiveLessons",
+    "updateStatisticsSheet"
+  ];
+
+  ScriptApp.getProjectTriggers().forEach(function(trigger) {
+    if (handlers.includes(trigger.getHandlerFunction())) {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  });
+
+  ScriptApp
+    .newTrigger("pollTelegramUpdates")
+    .timeBased()
+    .everyMinutes(1)
+    .create();
+
+  ScriptApp
+    .newTrigger("checkIntensiveLessons")
+    .timeBased()
+    .everyMinutes(1)
+    .create();
+
+  ScriptApp
+    .newTrigger("updateStatisticsSheet")
+    .timeBased()
+    .everyHours(1)
+    .create();
+
+  console.log("Тригери бота та статистики створено.");
+}
+
+/**
+ * Очищає webhook і чергу старих повідомлень.
+ * Запусти один раз перед переходом на polling.
+ */
+function deleteWebhookAndClearQueue() {
+  const result = telegramRequest("deleteWebhook", {
+    drop_pending_updates: true
+  });
+
+  PropertiesService
+    .getScriptProperties()
+    .deleteProperty(PROPERTIES.UPDATE_OFFSET);
+
+  console.log(result);
+}
+
+function getWebhookInfo() {
+  const result = telegramRequest("getWebhookInfo", {});
+  console.log(result);
+}
+
+function testBotConnection() {
+  const result = telegramRequest("getMe", {});
+  console.log(result);
+}
+
+function testSpreadsheetConnection() {
+  const sheet = getParticipantsSheet();
+  console.log("Таблиця підключена. Аркуш: " + sheet.getName());
+}
+
+
+function testConfiguration() {
+  if (!CONFIG.TELEGRAM_TOKEN ||
+      CONFIG.TELEGRAM_TOKEN === "ВСТАВ_НОВИЙ_ТОКЕН_БОТА") {
+    throw new Error("Встав токен Telegram-бота.");
+  }
+
+  if (!CONFIG.ADMIN_TELEGRAM_ID || CONFIG.ADMIN_TELEGRAM_ID === 0) {
+    throw new Error("Встав свій Telegram ID у ADMIN_TELEGRAM_ID.");
+  }
+
+  console.log("Налаштування версії 3.0 заповнені.");
+}
