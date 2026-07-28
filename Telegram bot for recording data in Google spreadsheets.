@@ -1,0 +1,506 @@
+const TELEGRAM_TOKEN = "Сюди_встав_телеграм_токен";
+const SPREADSHEET_ID = "Сюди_встав_IDгуглТаблиці";
+const SHEET_NAME = "Дані";
+const DRIVE_FOLDER_ID = "Сюди_встав_ID_назва_папки";
+
+// Залиш порожнім, щоб ботом могли користуватися всі.
+// Або встав сюди свій Telegram ID.
+const ALLOWED_USER_ID = "";
+
+
+/**
+ * Цю функцію потрібно запускати часовим тригером раз на хвилину.
+ */
+function pollTelegramUpdates() {
+  const lock = LockService.getScriptLock();
+
+  if (!lock.tryLock(5000)) {
+    console.log("Попередній запуск ще не завершився.");
+    return;
+  }
+
+  try {
+    const properties = PropertiesService.getScriptProperties();
+    const offset = properties.getProperty("telegram_offset") || "0";
+
+    const url =
+      "https://api.telegram.org/bot" +
+      TELEGRAM_TOKEN +
+      "/getUpdates?offset=" +
+      encodeURIComponent(offset) +
+      "&limit=100&timeout=0";
+
+    const response = UrlFetchApp.fetch(url, {
+      method: "get",
+      muteHttpExceptions: true
+    });
+
+    const responseCode = response.getResponseCode();
+    const responseText = response.getContentText();
+
+    console.log("getUpdates code: " + responseCode);
+    console.log("getUpdates response: " + responseText);
+
+    let result;
+
+    try {
+      result = JSON.parse(responseText);
+    } catch (error) {
+      throw new Error(
+        "Telegram повернув неправильну відповідь: " + responseText
+      );
+    }
+
+    if (!result.ok) {
+      throw new Error(
+        "Помилка отримання повідомлень Telegram: " + responseText
+      );
+    }
+
+    const updates = result.result || [];
+
+    for (const update of updates) {
+      try {
+        processUpdate(update);
+      } catch (error) {
+        console.error(
+          "Помилка обробки update " +
+          update.update_id +
+          ": " +
+          (error.stack || error)
+        );
+      } finally {
+        // Повідомлення вважаємо обробленим, щоб воно не повторювалося.
+        properties.setProperty(
+          "telegram_offset",
+          String(update.update_id + 1)
+        );
+      }
+    }
+
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+
+/**
+ * Обробляє одне повідомлення Telegram.
+ */
+function processUpdate(update) {
+  if (!update.message) {
+    return;
+  }
+
+  const message = update.message;
+  const chatId = message.chat.id;
+  const userId = String(message.from.id);
+  const text = String(message.text || "").trim();
+
+  if (ALLOWED_USER_ID && userId !== ALLOWED_USER_ID) {
+    sendMessage(chatId, "У вас немає доступу до цього бота.");
+    return;
+  }
+
+  const properties = PropertiesService.getScriptProperties();
+
+  if (text === "/start" || text === "/new") {
+    clearUserData(userId);
+
+    properties.setProperty(
+      userKey(userId, "step"),
+      "payment_id"
+    );
+
+    sendMessage(
+      chatId,
+      "Починаємо нову заявку.\n\nВведіть ID платежу:"
+    );
+
+    return;
+  }
+
+  if (text === "/cancel") {
+    clearUserData(userId);
+
+    sendMessage(
+      chatId,
+      "Заповнення скасовано.\n\nДля нової заявки напишіть /new"
+    );
+
+    return;
+  }
+
+  const step = properties.getProperty(
+    userKey(userId, "step")
+  );
+
+  if (!step) {
+    sendMessage(
+      chatId,
+      "Щоб створити нову заявку, напишіть /new"
+    );
+
+    return;
+  }
+
+  if (step === "payment_id") {
+    if (!text) {
+      sendMessage(chatId, "Введіть ID платежу текстом.");
+      return;
+    }
+
+    properties.setProperty(
+      userKey(userId, "payment_id"),
+      text
+    );
+
+    properties.setProperty(
+      userKey(userId, "step"),
+      "email"
+    );
+
+    sendMessage(chatId, "Введіть електронну пошту:");
+    return;
+  }
+
+  if (step === "email") {
+    if (!isValidEmail(text)) {
+      sendMessage(
+        chatId,
+        "Схоже, email введено неправильно.\n\nПриклад: example@gmail.com"
+      );
+
+      return;
+    }
+
+    properties.setProperty(
+      userKey(userId, "email"),
+      text
+    );
+
+    properties.setProperty(
+      userKey(userId, "step"),
+      "situation"
+    );
+
+    sendMessage(
+      chatId,
+      "Опишіть інформацію про ситуацію одним повідомленням:"
+    );
+
+    return;
+  }
+
+  if (step === "situation") {
+    if (!text) {
+      sendMessage(
+        chatId,
+        "Надішліть текстовий опис ситуації."
+      );
+
+      return;
+    }
+
+    properties.setProperty(
+      userKey(userId, "situation"),
+      text
+    );
+
+    properties.setProperty(
+      userKey(userId, "step"),
+      "photo"
+    );
+
+    sendMessage(
+      chatId,
+      "Тепер надішліть фотографію."
+    );
+
+    return;
+  }
+
+  if (step === "photo") {
+    if (!message.photo || message.photo.length === 0) {
+      sendMessage(
+        chatId,
+        "Будь ласка, надішліть саме фотографію."
+      );
+
+      return;
+    }
+
+    const photos = message.photo;
+    const largestPhoto = photos[photos.length - 1];
+    const fileId = largestPhoto.file_id;
+
+    const paymentId = properties.getProperty(
+      userKey(userId, "payment_id")
+    );
+
+    const email = properties.getProperty(
+      userKey(userId, "email")
+    );
+
+    const situation = properties.getProperty(
+      userKey(userId, "situation")
+    );
+
+    const photoUrl = saveTelegramPhotoToDrive(
+      fileId,
+      paymentId,
+      userId
+    );
+
+    const username = message.from.username
+      ? "@" + message.from.username
+      : "";
+
+    saveToSheet([
+      new Date(),
+      paymentId,
+      email,
+      situation,
+      photoUrl,
+      userId,
+      username
+    ]);
+
+    clearUserData(userId);
+
+    sendMessage(
+      chatId,
+      "✅ Заявку збережено.\n\n" +
+      "ID платежу: " + paymentId + "\n" +
+      "Email: " + email + "\n\n" +
+      "Для нового запису напишіть /new"
+    );
+  }
+}
+
+
+/**
+ * Завантажує фотографію з Telegram у Google Drive.
+ */
+function saveTelegramPhotoToDrive(fileId, paymentId, userId) {
+  const fileInfoUrl =
+    "https://api.telegram.org/bot" +
+    TELEGRAM_TOKEN +
+    "/getFile?file_id=" +
+    encodeURIComponent(fileId);
+
+  const fileInfoResponse = UrlFetchApp.fetch(fileInfoUrl, {
+    method: "get",
+    muteHttpExceptions: true
+  });
+
+  const fileInfoText = fileInfoResponse.getContentText();
+  const fileInfo = JSON.parse(fileInfoText);
+
+  if (!fileInfo.ok || !fileInfo.result.file_path) {
+    throw new Error(
+      "Не вдалося отримати фото з Telegram: " + fileInfoText
+    );
+  }
+
+  const telegramFileUrl =
+    "https://api.telegram.org/file/bot" +
+    TELEGRAM_TOKEN +
+    "/" +
+    fileInfo.result.file_path;
+
+  const photoResponse = UrlFetchApp.fetch(telegramFileUrl, {
+    method: "get",
+    muteHttpExceptions: true
+  });
+
+  if (photoResponse.getResponseCode() !== 200) {
+    throw new Error(
+      "Не вдалося завантажити фотографію. Код: " +
+      photoResponse.getResponseCode()
+    );
+  }
+
+  const blob = photoResponse.getBlob();
+  const extension = getFileExtension(
+    fileInfo.result.file_path
+  );
+
+  const safePaymentId = sanitizeFileName(paymentId);
+
+  const fileName =
+    Utilities.formatDate(
+      new Date(),
+      "Europe/Kyiv",
+      "yyyy-MM-dd_HH-mm-ss"
+    ) +
+    "_" +
+    safePaymentId +
+    "_" +
+    userId +
+    extension;
+
+  blob.setName(fileName);
+
+  const folder = DriveApp.getFolderById(
+    DRIVE_FOLDER_ID
+  );
+
+  const file = folder.createFile(blob);
+
+  // Людина з посиланням зможе переглянути фото.
+  file.setSharing(
+    DriveApp.Access.ANYONE_WITH_LINK,
+    DriveApp.Permission.VIEW
+  );
+
+  return file.getUrl();
+}
+
+
+/**
+ * Додає новий рядок у Google Таблицю.
+ */
+function saveToSheet(row) {
+  const spreadsheet = SpreadsheetApp.openById(
+    SPREADSHEET_ID
+  );
+
+  const sheet = spreadsheet.getSheetByName(
+    SHEET_NAME
+  );
+
+  if (!sheet) {
+    throw new Error(
+      'Аркуш "' + SHEET_NAME + '" не знайдено.'
+    );
+  }
+
+  sheet.appendRow(row);
+}
+
+
+/**
+ * Відправляє повідомлення користувачеві Telegram.
+ */
+function sendMessage(chatId, text) {
+  const url =
+    "https://api.telegram.org/bot" +
+    TELEGRAM_TOKEN +
+    "/sendMessage";
+
+  const response = UrlFetchApp.fetch(url, {
+    method: "post",
+    contentType: "application/json",
+    payload: JSON.stringify({
+      chat_id: chatId,
+      text: text
+    }),
+    muteHttpExceptions: true
+  });
+
+  const responseText = response.getContentText();
+
+  console.log(
+    "sendMessage code: " + response.getResponseCode()
+  );
+
+  console.log(
+    "sendMessage response: " + responseText
+  );
+
+  const result = JSON.parse(responseText);
+
+  if (!result.ok) {
+    throw new Error(
+      "Telegram не надіслав повідомлення: " +
+      responseText
+    );
+  }
+}
+
+
+function isValidEmail(email) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+
+function userKey(userId, field) {
+  return "user_" + userId + "_" + field;
+}
+
+
+function clearUserData(userId) {
+  const properties = PropertiesService.getScriptProperties();
+
+  properties.deleteProperty(
+    userKey(userId, "step")
+  );
+
+  properties.deleteProperty(
+    userKey(userId, "payment_id")
+  );
+
+  properties.deleteProperty(
+    userKey(userId, "email")
+  );
+
+  properties.deleteProperty(
+    userKey(userId, "situation")
+  );
+}
+
+
+function sanitizeFileName(value) {
+  return String(value || "payment")
+    .replace(/[\\/:*?"<>|#%]/g, "_")
+    .substring(0, 80);
+}
+
+
+function getFileExtension(filePath) {
+  const match = String(filePath).match(
+    /\.[a-zA-Z0-9]+$/
+  );
+
+  return match ? match[0] : ".jpg";
+}
+
+
+/**
+ * Запусти один раз, щоб видалити старий offset
+ * і почати чистий тест.
+ */
+function resetTelegramOffset() {
+  PropertiesService
+    .getScriptProperties()
+    .deleteProperty("telegram_offset");
+
+  console.log("Telegram offset очищено.");
+}
+
+
+/**
+ * Запусти один раз, щоб створити щохвилинний тригер.
+ */
+function createPollingTrigger() {
+  // Видаляємо старі тригери цієї самої функції.
+  const triggers = ScriptApp.getProjectTriggers();
+
+  for (const trigger of triggers) {
+    if (
+      trigger.getHandlerFunction() ===
+      "pollTelegramUpdates"
+    ) {
+      ScriptApp.deleteTrigger(trigger);
+    }
+  }
+
+  ScriptApp
+    .newTrigger("pollTelegramUpdates")
+    .timeBased()
+    .everyMinutes(1)
+    .create();
+
+  console.log("Щохвилинний тригер створено.");
+}
